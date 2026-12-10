@@ -1,0 +1,11 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {rankCash} from '../radar-cash.mjs';
+const opts={today:'2026-12-09',deadline:'2026-12-31'};
+const row={id:'a',probability:.5,netContribution:1000,prospectingCost:20,hours:2,expectedPaymentDate:'2026-12-20',verifiedContact:true,evidence:true};
+test('expected contribution and hourly ranking',()=>{const r=rankCash([row,{...row,id:'b',hours:1}],opts);assert.equal(r.ready[0].id,'b');assert.equal(r.ready[0].score,480);});
+test('unknown probability goes to review',()=>assert.equal(rankCash([{...row,probability:null}],opts).review.length,1));
+test('late payment and opt out excluded',()=>assert.equal(rankCash([{...row,expectedPaymentDate:'2027-01-01'},{...row,id:'b',optOut:true}],opts).queue.length,0));
+test('deduplication and hours budget',()=>assert.equal(rankCash([row,row,{...row,id:'b'}],{...opts,budgetHours:2}).queue.length,1));
+test('unverified contact goes to review',()=>assert.equal(rankCash([{...row,verifiedContact:false}],opts).review.length,1));
+test('expired window rejected',()=>assert.throws(()=>rankCash([],{...opts,today:'2027-01-01'})));
