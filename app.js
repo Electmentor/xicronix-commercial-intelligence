@@ -593,7 +593,8 @@ async function promoteRadarSignal(signalId){
  const signal=(data.radar||[]).find(row=>row.id===signalId);
  if(!signal)return;
  if(signal.lead_id){openLeadDetails(signal.lead_id);return;}
- if(!signal.actionable){notice('Esta señal todavía no está marcada como accionable.',true);return;}
+ if(!signal.actionable||!radarOpenEvidence(signal)){notice('Esta señal todavía no está marcada como accionable o está cerrada.',true);return;}
+ if(!recentCommercialEvidence(signal.last_verified_at)){notice(revalidateProspectNote,true);return;}
  busy=true;render();notice('Promoviendo señal al CRM…');
  try{
   const {data:result,error}=await sb.rpc('crm_promote_radar_signal',{p_signal_id:signalId});
@@ -1813,10 +1814,11 @@ function renderRadarRecords(){
  if(failures.radar){$('recordList').innerHTML='<div class="panel empty">No pudimos cargar el Radar Comercial. Pulsa Actualizar para reintentar.</div>';return;}
  if(!rows.length){$('recordList').innerHTML='<section class="radar-hero panel"><div><p class="eyebrow">A009 / RADAR COMERCIAL</p><h2>No hay oportunidades que superen el filtro actual.</h2><p>Esto es correcto: el Radar prioriza precisión y evidencia antes que volumen.</p></div></section>';return;}
  const pageRows=rows.slice(pageIndex*size,(pageIndex+1)*size);
- const critical=rows.filter(row=>row.classification==='CRITICAL').length;
- const high=rows.filter(row=>row.classification==='HIGH').length;
- const potential=rows.filter(row=>row.classification==='POTENTIAL').length;
- const observe=rows.filter(row=>row.classification==='OBSERVE').length;
+ const openRows=rows.filter(radarOpenEvidence);
+ const critical=openRows.filter(row=>row.classification==='CRITICAL').length;
+ const high=openRows.filter(row=>row.classification==='HIGH').length;
+ const potential=openRows.filter(row=>row.classification==='POTENTIAL').length;
+ const observe=openRows.filter(row=>row.classification==='OBSERVE').length;
  const metrics='<section class="radar-metrics"><article><b>'+critical+'</b><span>Críticas</span></article><article><b>'+high+'</b><span>Alta prioridad</span></article><article><b>'+potential+'</b><span>Potenciales</span></article><article><b>'+observe+'</b><span>Observación</span></article></section>';
  const cards=pageRows.map(row=>{
   const source=safeExternalUrl(row.source_url);
@@ -1835,9 +1837,10 @@ function renderRadarRecords(){
     (row.contact_phone?'<a class="radar-action-button primary" href="'+esc(radarPhoneHref(row.contact_phone))+'">Llamar</a>':'')+
     (row.contact_email?'<a class="radar-action-button" href="'+esc(radarMailHref(row))+'">Correo Zoho</a>':'')+
     '<button type="button" class="radar-action-button" data-case-whatsapp-radar="'+esc(row.id)+'">WhatsApp</button>'+
-    (row.lead_id?'<button type="button" class="radar-action-button" data-radar-lead="'+row.id+'">Abrir prospecto</button>':['RESOLVED','DISCARDED'].includes(radarState(row))?'':row.actionable?'<button type="button" class="radar-action-button primary" data-radar-promote="'+row.id+'">Promover a CRM</button>':'<button type="button" class="radar-action-button" data-radar-lead="'+row.id+'">Preparar prospecto</button>')+
+    (row.lead_id?'<button type="button" class="radar-action-button" data-radar-lead="'+row.id+'">Abrir prospecto</button>':['RESOLVED','DISCARDED'].includes(radarState(row))?'':row.actionable&&radarOpenEvidence(row)&&recentCommercialEvidence(row.last_verified_at)?'<button type="button" class="radar-action-button primary" data-radar-promote="'+row.id+'">Promover a CRM</button>':'<button type="button" class="radar-action-button" data-radar-lead="'+row.id+'">Preparar prospecto</button>')+
     (row.lead_id&&writableFor('activities')?'<button type="button" class="radar-action-button" data-radar-activity="'+row.lead_id+'">Registrar acción</button>':'')+
    '</div>'+
+   (radarOpenEvidence(row)&&row.actionable&&!recentCommercialEvidence(row.last_verified_at)?'<p class="radar-summary">'+esc(revalidateProspectNote)+'</p>':'')+
    renderRadarLifecycle(row,canManageRadar())+
    '<div class="radar-action"><p><b>Siguiente acción:</b> '+esc(row.next_action||'Continuar investigación remota')+'</p><p><b>Riesgo:</b> '+esc(row.principal_risk||'Sin riesgo principal registrado')+'</p></div>'+
    '<footer><span>'+esc(row.competitor_or_supplier?'Proveedor/competencia: '+row.competitor_or_supplier:'Proveedor actual: no identificado')+'</span>'+
@@ -2158,7 +2161,7 @@ function renderPotentialProspects(){
    const b=prospectBucketMeta(row);
    const liveRadar=row.source_kind==='RADAR_LIVE';
    const scoreLabel=liveRadar?'RADAR '+(row.radar_score??'—'):'XWIN '+(row.xwin_score??'—');
-   return '<article class="pi-modern-card '+(liveRadar?'pi-live-radar':'')+'"><header><div><span class="badge '+b.cls+'">'+esc(b.label)+'</span><h3>'+esc(row.name||'Institución')+'</h3><small>'+esc([row.district,row.department,row.ruc&&('RUC '+row.ruc)].filter(Boolean).join(' · '))+(row.source_kind!=='SNAPSHOT'?'<br>Radar verificado '+esc(row.radar_verified_at?new Date(row.radar_verified_at).toLocaleString('es-PE',{dateStyle:'short',timeStyle:'short'}):'recientemente'):'')+'</small></div><strong>'+esc(scoreLabel)+'</strong></header>'+
+   return '<article class="pi-modern-card '+(liveRadar?'pi-live-radar':'')+'"><header><div><span class="badge '+b.cls+'">'+esc(b.label)+'</span><h3>'+esc(row.name||'Institución')+'</h3><small>'+esc([row.district,row.department,row.ruc&&('RUC '+row.ruc)].filter(Boolean).join(' · '))+(row.source_kind!=='SNAPSHOT'?'<br>Radar verificado '+esc(row.radar_verified_at?new Date(row.radar_verified_at).toLocaleString('es-PE',{dateStyle:'short',timeStyle:'short'}):'sin fecha verificable'):'')+'</small></div><strong>'+esc(scoreLabel)+'</strong></header>'+
    (liveRadar?'<div class="pi-score-strip"><span><b>'+(row.radar_score??'—')+'</b><small>Radar</small></span><span><b>'+(row.radar_evidence_score??'—')+'</b><small>Evidencia</small></span><span><b>'+(row.radar_fit_score??'—')+'</b><small>Fit</small></span><span><b>'+(row.radar_budget_score??'—')+'</b><small>Presupuesto</small></span></div>':'<div class="pi-score-strip"><span><b>'+(row.xpps_score??'—')+'</b><small>XPPS</small></span><span><b>'+(row.xwin_confidence??'—')+'%</b><small>Confianza XWIN</small></span><span><b>'+(row.procurement_readiness_score??'—')+'</b><small>Readiness</small></span><span><b>'+(row.rollout_potential_score??'—')+'</b><small>Rollout</small></span></div>')+
    '<div class="pi-story"><p><b>Economía</b>'+esc(prospectEconomicLabel(row))+(row.market_segment_proxy?'<small>'+esc(row.market_segment_proxy)+' · conf. '+(row.economic_profile_confidence??'—')+'%</small>':'')+'</p>'+
    '<p><b>Escala</b>'+Number(row.network_campus_count||1)+' sede(s) · '+Number(row.network_department_count||1)+' departamento(s)<small>'+esc(row.procurement_model||'Modelo de compra no confirmado')+'</small></p>'+
