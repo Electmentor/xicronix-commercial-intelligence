@@ -13,7 +13,7 @@ const offers=Object.freeze({
 const common=['scope','price','cost','margin','delivery','safety','legal','commercialApproval','profileApproved'];
 const integer=v=>Number.isSafeInteger(v)&&v>=0;
 export function operationalGate(offerId,context={}){
- const offer=offers[offerId];
+ const offer=Object.hasOwn(offers,offerId)?offers[offerId]:null;
  const c=context&&typeof context==='object'?context:{};
  const verified=c.verified&&typeof c.verified==='object'?c.verified:{};
  const missing=offer?[...common,...offer.requires].filter(k=>verified[k]!==true):['offer'];
