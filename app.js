@@ -18,6 +18,7 @@ import {caseRequestContext,caseInboundMail,caseUnconfirmedMailActivity,caseRespo
 import {buildCaseReply,caseReplyContext} from './case-reply.mjs';
 import {renderDirectionCases,renderDirectionDetail,createDirectionController,caseError} from './case-direction.mjs';
 import {crmClientConfig} from './crm-environment.mjs';
+import {firstSaleReview} from './first-sale-review.mjs?v=1.0-experimental';
 
 const $ = id => document.getElementById(id);
 const CLIENT_BUILD='v2.49.1';
@@ -459,11 +460,20 @@ async function allRows(table,org){
  if(error)throw error;rows.push(...batch);if(batch.length<500)return rows;
  }
 }
+// Operational evidence gate; original Radar/XPPS/XWIN scores remain unchanged.
+const PROSPECT_EVIDENCE_MAX_AGE_MS=30*86400000;
+const radarOpenEvidence=row=>!['RESOLVED','DISCARDED'].includes(row.workflow_status)&&row.classification!=='DISCARD'&&row.signal_type!=='SYSTEM_TEST';
+const recentCommercialEvidence=(timestamp,now=Date.now())=>{
+ const at=Date.parse(timestamp);
+ return Number.isFinite(at)&&at<=now&&now-at<=PROSPECT_EVIDENCE_MAX_AGE_MS;
+};
+const revalidateProspectNote='Revalidar evidencia comercial y canal institucional antes de promover o contactar.';
 function intelligenceFreshness(){
- const latest=(rows,fields)=>Math.max(0,...(rows||[]).map(row=>fields.map(key=>Date.parse(row?.[key])).find(Number.isFinite)||0));
- const snapshotLatest=latest(data.prospects,['snapshot_at']);
- const radarLatest=latest(data.radar,['last_verified_at','updated_at','created_at']);
- const now=Date.now(),snapshotAge=snapshotLatest?now-snapshotLatest:Infinity,radarAge=radarLatest?now-radarLatest:Infinity;
+ const now=Date.now();
+ const latest=(rows,field)=>Math.max(0,...(rows||[]).map(row=>Date.parse(row?.[field])).filter(at=>Number.isFinite(at)&&at<=now));
+ const snapshotLatest=latest(data.prospects,'source_fresh_at');
+ const radarLatest=latest((data.radar||[]).filter(radarOpenEvidence),'last_verified_at');
+ const snapshotAge=snapshotLatest?now-snapshotLatest:Infinity,radarAge=radarLatest?now-radarLatest:Infinity;
  return {
   snapshotLatest,radarLatest,snapshotAge,radarAge,
   snapshotFresh:snapshotAge<=24*3600000,
@@ -471,24 +481,39 @@ function intelligenceFreshness(){
  };
 }
 function liveProspectRows(){
- const snapshot=(data.prospects||[]).map(row=>({...row,source_kind:'SNAPSHOT'}));
+ const now=Date.now();
+ const snapshot=(data.prospects||[]).map(row=>{
+   const copy={...row,source_kind:'SNAPSHOT'};
+   if(copy.operating_bucket==='ACTION_NOW'&&!recentCommercialEvidence(copy.source_fresh_at,now)){
+     copy.operating_bucket='REVALIDATE';
+     copy.next_action=revalidateProspectNote;
+   }
+   return copy;
+ });
  const byName=new Map(snapshot.map(row=>[normalize(row.name||''),row]).filter(([key])=>key));
  for(const signal of (data.radar||[])){
-  if(signal.classification==='DISCARD'||signal.lead_id)continue;
+  if(!radarOpenEvidence(signal)||signal.lead_id)continue;
   if(!signal.actionable&&!['CRITICAL','HIGH','POTENTIAL'].includes(signal.classification))continue;
+  const fresh=recentCommercialEvidence(signal.last_verified_at,now);
+  const actionable=signal.actionable===true&&fresh;
+  const staleAction=signal.actionable===true&&!fresh;
+  const next=staleAction?revalidateProspectNote:signal.next_action;
   const key=normalize(signal.institution_name||'');
   const existing=key?byName.get(key):null;
   if(existing){
     existing.source_kind='SNAPSHOT+RADAR';
     existing.radar_signal_id=signal.id;
     existing.radar_score=Number(signal.weighted_score)||0;
-    existing.radar_verified_at=signal.last_verified_at||signal.updated_at||signal.created_at||null;
-    existing.radar_actionable=!!signal.actionable;
+    existing.radar_verified_at=signal.last_verified_at||null;
+    existing.radar_actionable=actionable;
     existing.radar_evidence_score=signal.evidence_score;
     existing.radar_fit_score=signal.fit_score;
     existing.radar_budget_score=signal.budget_score;
-    if(signal.actionable)existing.operating_bucket='ACTION_NOW';
-    if(signal.next_action)existing.next_action=signal.next_action;
+    if(actionable){existing.operating_bucket='ACTION_NOW';if(next)existing.next_action=next;}
+    else if(existing.operating_bucket!=='ACTION_NOW'){
+      if(staleAction){existing.operating_bucket='REVALIDATE';existing.next_action=next;}
+      else if(fresh&&next&&existing.operating_bucket!=='REVALIDATE')existing.next_action=next;
+    }
     continue;
   }
   const mapped={
@@ -498,14 +523,14 @@ function liveProspectRows(){
     city:signal.city,
     district:signal.city,
     department:signal.region,
-    operating_bucket:signal.actionable?'ACTION_NOW':['CRITICAL','HIGH'].includes(signal.classification)?'RESEARCH_FIRST':'MONITOR',
-    operating_recommendation:signal.next_action||signal.signal_summary||'Revisar evidencia Radar.',
-    next_action:signal.next_action,
+    operating_bucket:actionable?'ACTION_NOW':staleAction?'REVALIDATE':['CRITICAL','HIGH'].includes(signal.classification)?'RESEARCH_FIRST':'MONITOR',
+    operating_recommendation:next||signal.signal_summary||'Revisar evidencia Radar.',
+    next_action:next,
     source_kind:'RADAR_LIVE',
     radar_signal_id:signal.id,
     radar_score:Number(signal.weighted_score)||0,
-    radar_verified_at:signal.last_verified_at||signal.updated_at||signal.created_at||null,
-    radar_actionable:!!signal.actionable,
+    radar_verified_at:signal.last_verified_at||null,
+    radar_actionable:actionable,
     radar_evidence_score:signal.evidence_score,
     radar_fit_score:signal.fit_score,
     radar_budget_score:signal.budget_score,
@@ -569,7 +594,8 @@ async function promoteRadarSignal(signalId){
  const signal=(data.radar||[]).find(row=>row.id===signalId);
  if(!signal)return;
  if(signal.lead_id){openLeadDetails(signal.lead_id);return;}
- if(!signal.actionable){notice('Esta señal todavía no está marcada como accionable.',true);return;}
+ if(!signal.actionable||!radarOpenEvidence(signal)){notice('Esta señal todavía no está marcada como accionable o está cerrada.',true);return;}
+ if(!recentCommercialEvidence(signal.last_verified_at)){notice(revalidateProspectNote,true);return;}
  busy=true;render();notice('Promoviendo señal al CRM…');
  try{
   const {data:result,error}=await sb.rpc('crm_promote_radar_signal',{p_signal_id:signalId});
@@ -1769,6 +1795,12 @@ function openLeadFromRadar(signalId){
  });
 }
 
+function renderFirstSaleReview(rows){
+ const review=firstSaleReview(rows);
+ return '<section class="radar-intro panel" aria-label="Primera venta · revisión experimental"><div><p class="eyebrow">PRIMERA VENTA · OMEGA / A.02 · EXPERIMENTAL</p><h2>Hasta cinco investigaciones prioritarias</h2><p>Hipótesis de oferta, no demanda confirmada. El perfil operativo privado aún requiere validación; no autoriza cotizaciones, pedidos ni desembolsos. Puntuación Radar original conservada.</p>'+
+ (review.length?'<ol>'+review.map(r=>'<li><strong>'+esc(r.name)+'</strong> · '+esc(r.city)+' · Radar '+esc(r.score??'—')+'<br>'+esc(r.offer?.label||'Oferta por investigar')+' · '+esc(r.status==='REVALIDATE'?'Revalidar':'Revisión de descubrimiento')+'<br>'+esc(r.nextAction)+'</li>').join('')+'</ol>':'<p>No hay señales abiertas para revisión.</p>')+
+ '<p><small>Revisión calculada al abrir o actualizar Radar. No envía mensajes ni modifica registros.</small></p></div></section>';
+}
 function renderRadarRecords(){
  $('recordContext').hidden=true;$('sellerSummary').hidden=true;
  $('importBtn').hidden=true;$('importHelp').hidden=true;
@@ -1789,10 +1821,11 @@ function renderRadarRecords(){
  if(failures.radar){$('recordList').innerHTML='<div class="panel empty">No pudimos cargar el Radar Comercial. Pulsa Actualizar para reintentar.</div>';return;}
  if(!rows.length){$('recordList').innerHTML='<section class="radar-hero panel"><div><p class="eyebrow">A009 / RADAR COMERCIAL</p><h2>No hay oportunidades que superen el filtro actual.</h2><p>Esto es correcto: el Radar prioriza precisión y evidencia antes que volumen.</p></div></section>';return;}
  const pageRows=rows.slice(pageIndex*size,(pageIndex+1)*size);
- const critical=rows.filter(row=>row.classification==='CRITICAL').length;
- const high=rows.filter(row=>row.classification==='HIGH').length;
- const potential=rows.filter(row=>row.classification==='POTENTIAL').length;
- const observe=rows.filter(row=>row.classification==='OBSERVE').length;
+ const openRows=rows.filter(radarOpenEvidence);
+ const critical=openRows.filter(row=>row.classification==='CRITICAL').length;
+ const high=openRows.filter(row=>row.classification==='HIGH').length;
+ const potential=openRows.filter(row=>row.classification==='POTENTIAL').length;
+ const observe=openRows.filter(row=>row.classification==='OBSERVE').length;
  const metrics='<section class="radar-metrics"><article><b>'+critical+'</b><span>Críticas</span></article><article><b>'+high+'</b><span>Alta prioridad</span></article><article><b>'+potential+'</b><span>Potenciales</span></article><article><b>'+observe+'</b><span>Observación</span></article></section>';
  const cards=pageRows.map(row=>{
   const source=safeExternalUrl(row.source_url);
@@ -1811,9 +1844,10 @@ function renderRadarRecords(){
     (row.contact_phone?'<a class="radar-action-button primary" href="'+esc(radarPhoneHref(row.contact_phone))+'">Llamar</a>':'')+
     (row.contact_email?'<a class="radar-action-button" href="'+esc(radarMailHref(row))+'">Correo Zoho</a>':'')+
     '<button type="button" class="radar-action-button" data-case-whatsapp-radar="'+esc(row.id)+'">WhatsApp</button>'+
-    (row.lead_id?'<button type="button" class="radar-action-button" data-radar-lead="'+row.id+'">Abrir prospecto</button>':['RESOLVED','DISCARDED'].includes(radarState(row))?'':row.actionable?'<button type="button" class="radar-action-button primary" data-radar-promote="'+row.id+'">Promover a CRM</button>':'<button type="button" class="radar-action-button" data-radar-lead="'+row.id+'">Preparar prospecto</button>')+
+    (row.lead_id?'<button type="button" class="radar-action-button" data-radar-lead="'+row.id+'">Abrir prospecto</button>':['RESOLVED','DISCARDED'].includes(radarState(row))?'':row.actionable&&radarOpenEvidence(row)&&recentCommercialEvidence(row.last_verified_at)?'<button type="button" class="radar-action-button primary" data-radar-promote="'+row.id+'">Promover a CRM</button>':'<button type="button" class="radar-action-button" data-radar-lead="'+row.id+'">Preparar prospecto</button>')+
     (row.lead_id&&writableFor('activities')?'<button type="button" class="radar-action-button" data-radar-activity="'+row.lead_id+'">Registrar acción</button>':'')+
    '</div>'+
+   (radarOpenEvidence(row)&&row.actionable&&!recentCommercialEvidence(row.last_verified_at)?'<p class="radar-summary">'+esc(revalidateProspectNote)+'</p>':'')+
    renderRadarLifecycle(row,canManageRadar())+
    '<div class="radar-action"><p><b>Siguiente acción:</b> '+esc(row.next_action||'Continuar investigación remota')+'</p><p><b>Riesgo:</b> '+esc(row.principal_risk||'Sin riesgo principal registrado')+'</p></div>'+
    '<footer><span>'+esc(row.competitor_or_supplier?'Proveedor/competencia: '+row.competitor_or_supplier:'Proveedor actual: no identificado')+'</span>'+
@@ -1821,7 +1855,7 @@ function renderRadarRecords(){
    (row.lead_id?'<span class="radar-linked">Lead vinculado</span>':'')+'</footer>'+
   '</article>';
  }).join('');
- $('recordList').innerHTML=metrics+'<section class="radar-intro panel"><div><p class="eyebrow">RADAR COMERCIAL XICRONIX</p><h2>Oportunidades filtradas para actuar con menos fricción.</h2><p>Orden: clasificación → Lima/proximidad operativa → score. Una señal no se convierte automáticamente en lead.</p></div></section><section class="radar-grid">'+cards+'</section>';
+ $('recordList').innerHTML=renderFirstSaleReview(scopedRows('radar')||[])+metrics+'<section class="radar-intro panel"><div><p class="eyebrow">RADAR COMERCIAL XICRONIX</p><h2>Oportunidades filtradas para actuar con menos fricción.</h2><p>Orden: clasificación → Lima/proximidad operativa → score. Una señal no se convierte automáticamente en lead.</p></div></section><section class="radar-grid">'+cards+'</section>';
 }
 
 
@@ -2134,7 +2168,7 @@ function renderPotentialProspects(){
    const b=prospectBucketMeta(row);
    const liveRadar=row.source_kind==='RADAR_LIVE';
    const scoreLabel=liveRadar?'RADAR '+(row.radar_score??'—'):'XWIN '+(row.xwin_score??'—');
-   return '<article class="pi-modern-card '+(liveRadar?'pi-live-radar':'')+'"><header><div><span class="badge '+b.cls+'">'+esc(b.label)+'</span><h3>'+esc(row.name||'Institución')+'</h3><small>'+esc([row.district,row.department,row.ruc&&('RUC '+row.ruc)].filter(Boolean).join(' · '))+(row.source_kind!=='SNAPSHOT'?'<br>Radar verificado '+esc(row.radar_verified_at?new Date(row.radar_verified_at).toLocaleString('es-PE',{dateStyle:'short',timeStyle:'short'}):'recientemente'):'')+'</small></div><strong>'+esc(scoreLabel)+'</strong></header>'+
+   return '<article class="pi-modern-card '+(liveRadar?'pi-live-radar':'')+'"><header><div><span class="badge '+b.cls+'">'+esc(b.label)+'</span><h3>'+esc(row.name||'Institución')+'</h3><small>'+esc([row.district,row.department,row.ruc&&('RUC '+row.ruc)].filter(Boolean).join(' · '))+(row.source_kind!=='SNAPSHOT'?'<br>Radar verificado '+esc(row.radar_verified_at?new Date(row.radar_verified_at).toLocaleString('es-PE',{dateStyle:'short',timeStyle:'short'}):'sin fecha verificable'):'')+'</small></div><strong>'+esc(scoreLabel)+'</strong></header>'+
    (liveRadar?'<div class="pi-score-strip"><span><b>'+(row.radar_score??'—')+'</b><small>Radar</small></span><span><b>'+(row.radar_evidence_score??'—')+'</b><small>Evidencia</small></span><span><b>'+(row.radar_fit_score??'—')+'</b><small>Fit</small></span><span><b>'+(row.radar_budget_score??'—')+'</b><small>Presupuesto</small></span></div>':'<div class="pi-score-strip"><span><b>'+(row.xpps_score??'—')+'</b><small>XPPS</small></span><span><b>'+(row.xwin_confidence??'—')+'%</b><small>Confianza XWIN</small></span><span><b>'+(row.procurement_readiness_score??'—')+'</b><small>Readiness</small></span><span><b>'+(row.rollout_potential_score??'—')+'</b><small>Rollout</small></span></div>')+
    '<div class="pi-story"><p><b>Economía</b>'+esc(prospectEconomicLabel(row))+(row.market_segment_proxy?'<small>'+esc(row.market_segment_proxy)+' · conf. '+(row.economic_profile_confidence??'—')+'%</small>':'')+'</p>'+
    '<p><b>Escala</b>'+Number(row.network_campus_count||1)+' sede(s) · '+Number(row.network_department_count||1)+' departamento(s)<small>'+esc(row.procurement_model||'Modelo de compra no confirmado')+'</small></p>'+
