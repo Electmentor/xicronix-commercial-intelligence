@@ -1,0 +1,26 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const source=readFileSync(new URL('../app.js',import.meta.url),'utf8');
+const start=source.indexOf('// Operational evidence gate;');
+const end=source.indexOf('const isCommercialTask',start);
+assert.ok(start>=0&&end>start);
+const now=Date.parse('2026-12-11T23:59:00Z');
+class Clock extends Date{static now(){return now;}}
+const evaluate=new Function('data','normalize','Date',source.slice(start,end)+';return {rows:liveProspectRows(),freshness:intelligenceFreshness()};');
+const run=(radar=[],prospects=[])=>evaluate({radar,prospects},s=>String(s).toLowerCase().trim(),Clock);
+const fresh='2026-12-11T23:00:00Z',stale='2026-11-10T23:00:00Z';
+const signal={id:'r1',institution_name:'Caso sintético',classification:'HIGH',workflow_status:'RESEARCHING',signal_type:'EXAMPLE',weighted_score:85,actionable:true,next_action:'Validar necesidad',last_verified_at:fresh};
+const snapshot={name:'Caso sintético',operating_bucket:'ACTION_NOW',source_fresh_at:fresh,next_action:'Llamada autorizada'};
+test('fresh signal retains original score and action',()=>{const r=run([signal]).rows[0];assert.equal(r.operating_bucket,'ACTION_NOW');assert.equal(r.radar_actionable,true);assert.equal(r.radar_score,85);});
+test('stale action becomes revalidation without mutating score',()=>{const r=run([{...signal,last_verified_at:stale}]).rows[0];assert.equal(r.operating_bucket,'REVALIDATE');assert.equal(r.radar_actionable,false);assert.equal(r.radar_score,85);});
+test('missing verified date is not replaced by edited date',()=>{const r=run([{...signal,last_verified_at:null,updated_at:fresh}]);assert.equal(r.rows[0].operating_bucket,'REVALIDATE');assert.equal(r.freshness.radarFresh,false);});
+test('future timestamp does not qualify',()=>assert.equal(run([{...signal,last_verified_at:'2026-12-12T23:00:00Z'}]).rows[0].operating_bucket,'REVALIDATE'));
+test('closed signals stay out of active prospects',()=>assert.equal(run([{...signal,workflow_status:'DISCARDED'},{...signal,id:'r2',workflow_status:'RESOLVED'}]).rows.length,0));
+test('system test excluded',()=>assert.equal(run([{...signal,signal_type:'SYSTEM_TEST'}]).rows.length,0));
+test('linked lead not duplicated',()=>assert.equal(run([{...signal,lead_id:'l1'}]).rows.length,0));
+test('stale snapshot action becomes revalidation',()=>assert.equal(run([],[{...snapshot,source_fresh_at:stale}]).rows[0].operating_bucket,'REVALIDATE'));
+test('fresh snapshot keeps its own recommendation when radar is stale',()=>{const r=run([{...signal,last_verified_at:stale}],[snapshot]).rows[0];assert.equal(r.next_action,'Llamada autorizada');assert.equal(r.operating_bucket,'ACTION_NOW');});
+test('nonactionable potential stays monitor',()=>assert.equal(run([{...signal,classification:'POTENTIAL',actionable:false}]).rows[0].operating_bucket,'MONITOR'));
+test('republished historical snapshot is not fresh evidence',()=>assert.equal(run([],[{...snapshot,source_fresh_at:null,snapshot_at:fresh}]).freshness.snapshotFresh,false));
+test('source objects preserved',()=>{const a={...signal,last_verified_at:stale},b={...snapshot,source_fresh_at:stale};const before=JSON.stringify([a,b]);run([a],[b]);assert.equal(JSON.stringify([a,b]),before);});
