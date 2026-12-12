@@ -18,6 +18,7 @@ import {caseRequestContext,caseInboundMail,caseUnconfirmedMailActivity,caseRespo
 import {buildCaseReply,caseReplyContext} from './case-reply.mjs';
 import {renderDirectionCases,renderDirectionDetail,createDirectionController,caseError} from './case-direction.mjs';
 import {crmClientConfig} from './crm-environment.mjs';
+import {firstSaleReview} from './first-sale-review.mjs?v=1.0-experimental';
 
 const $ = id => document.getElementById(id);
 const CLIENT_BUILD='v2.49.1';
@@ -1794,6 +1795,12 @@ function openLeadFromRadar(signalId){
  });
 }
 
+function renderFirstSaleReview(rows){
+ const review=firstSaleReview(rows);
+ return '<section class="radar-intro panel" aria-label="Primera venta · revisión experimental"><div><p class="eyebrow">PRIMERA VENTA · OMEGA / A.02 · EXPERIMENTAL</p><h2>Hasta cinco investigaciones prioritarias</h2><p>Hipótesis de oferta, no demanda confirmada. El perfil operativo privado aún requiere validación; no autoriza cotizaciones, pedidos ni desembolsos. Puntuación Radar original conservada.</p>'+
+ (review.length?'<ol>'+review.map(r=>'<li><strong>'+esc(r.name)+'</strong> · '+esc(r.city)+' · Radar '+esc(r.score??'—')+'<br>'+esc(r.offer?.label||'Oferta por investigar')+' · '+esc(r.status==='REVALIDATE'?'Revalidar':'Revisión de descubrimiento')+'<br>'+esc(r.nextAction)+'</li>').join('')+'</ol>':'<p>No hay señales abiertas para revisión.</p>')+
+ '<p><small>Revisión calculada al abrir o actualizar Radar. No envía mensajes ni modifica registros.</small></p></div></section>';
+}
 function renderRadarRecords(){
  $('recordContext').hidden=true;$('sellerSummary').hidden=true;
  $('importBtn').hidden=true;$('importHelp').hidden=true;
@@ -1848,7 +1855,7 @@ function renderRadarRecords(){
    (row.lead_id?'<span class="radar-linked">Lead vinculado</span>':'')+'</footer>'+
   '</article>';
  }).join('');
- $('recordList').innerHTML=metrics+'<section class="radar-intro panel"><div><p class="eyebrow">RADAR COMERCIAL XICRONIX</p><h2>Oportunidades filtradas para actuar con menos fricción.</h2><p>Orden: clasificación → Lima/proximidad operativa → score. Una señal no se convierte automáticamente en lead.</p></div></section><section class="radar-grid">'+cards+'</section>';
+ $('recordList').innerHTML=renderFirstSaleReview(scopedRows('radar')||[])+metrics+'<section class="radar-intro panel"><div><p class="eyebrow">RADAR COMERCIAL XICRONIX</p><h2>Oportunidades filtradas para actuar con menos fricción.</h2><p>Orden: clasificación → Lima/proximidad operativa → score. Una señal no se convierte automáticamente en lead.</p></div></section><section class="radar-grid">'+cards+'</section>';
 }
 
 
