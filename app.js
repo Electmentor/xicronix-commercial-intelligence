@@ -459,11 +459,20 @@ async function allRows(table,org){
  if(error)throw error;rows.push(...batch);if(batch.length<500)return rows;
  }
 }
+// Operational evidence gate; original Radar/XPPS/XWIN scores remain unchanged.
+const PROSPECT_EVIDENCE_MAX_AGE_MS=30*86400000;
+const radarOpenEvidence=row=>!['RESOLVED','DISCARDED'].includes(row.workflow_status)&&row.classification!=='DISCARD'&&row.signal_type!=='SYSTEM_TEST';
+const recentCommercialEvidence=(timestamp,now=Date.now())=>{
+ const at=Date.parse(timestamp);
+ return Number.isFinite(at)&&at<=now&&now-at<=PROSPECT_EVIDENCE_MAX_AGE_MS;
+};
+const revalidateProspectNote='Revalidar evidencia comercial y canal institucional antes de promover o contactar.';
 function intelligenceFreshness(){
- const latest=(rows,fields)=>Math.max(0,...(rows||[]).map(row=>fields.map(key=>Date.parse(row?.[key])).find(Number.isFinite)||0));
- const snapshotLatest=latest(data.prospects,['snapshot_at']);
- const radarLatest=latest(data.radar,['last_verified_at','updated_at','created_at']);
- const now=Date.now(),snapshotAge=snapshotLatest?now-snapshotLatest:Infinity,radarAge=radarLatest?now-radarLatest:Infinity;
+ const now=Date.now();
+ const latest=(rows,field)=>Math.max(0,...(rows||[]).map(row=>Date.parse(row?.[field])).filter(at=>Number.isFinite(at)&&at<=now));
+ const snapshotLatest=latest(data.prospects,'source_fresh_at');
+ const radarLatest=latest((data.radar||[]).filter(radarOpenEvidence),'last_verified_at');
+ const snapshotAge=snapshotLatest?now-snapshotLatest:Infinity,radarAge=radarLatest?now-radarLatest:Infinity;
  return {
   snapshotLatest,radarLatest,snapshotAge,radarAge,
   snapshotFresh:snapshotAge<=24*3600000,
@@ -471,24 +480,39 @@ function intelligenceFreshness(){
  };
 }
 function liveProspectRows(){
- const snapshot=(data.prospects||[]).map(row=>({...row,source_kind:'SNAPSHOT'}));
+ const now=Date.now();
+ const snapshot=(data.prospects||[]).map(row=>{
+   const copy={...row,source_kind:'SNAPSHOT'};
+   if(copy.operating_bucket==='ACTION_NOW'&&!recentCommercialEvidence(copy.source_fresh_at,now)){
+     copy.operating_bucket='REVALIDATE';
+     copy.next_action=revalidateProspectNote;
+   }
+   return copy;
+ });
  const byName=new Map(snapshot.map(row=>[normalize(row.name||''),row]).filter(([key])=>key));
  for(const signal of (data.radar||[])){
-  if(signal.classification==='DISCARD'||signal.lead_id)continue;
+  if(!radarOpenEvidence(signal)||signal.lead_id)continue;
   if(!signal.actionable&&!['CRITICAL','HIGH','POTENTIAL'].includes(signal.classification))continue;
+  const fresh=recentCommercialEvidence(signal.last_verified_at,now);
+  const actionable=signal.actionable===true&&fresh;
+  const staleAction=signal.actionable===true&&!fresh;
+  const next=staleAction?revalidateProspectNote:signal.next_action;
   const key=normalize(signal.institution_name||'');
   const existing=key?byName.get(key):null;
   if(existing){
     existing.source_kind='SNAPSHOT+RADAR';
     existing.radar_signal_id=signal.id;
     existing.radar_score=Number(signal.weighted_score)||0;
-    existing.radar_verified_at=signal.last_verified_at||signal.updated_at||signal.created_at||null;
-    existing.radar_actionable=!!signal.actionable;
+    existing.radar_verified_at=signal.last_verified_at||null;
+    existing.radar_actionable=actionable;
     existing.radar_evidence_score=signal.evidence_score;
     existing.radar_fit_score=signal.fit_score;
     existing.radar_budget_score=signal.budget_score;
-    if(signal.actionable)existing.operating_bucket='ACTION_NOW';
-    if(signal.next_action)existing.next_action=signal.next_action;
+    if(actionable){existing.operating_bucket='ACTION_NOW';if(next)existing.next_action=next;}
+    else if(existing.operating_bucket!=='ACTION_NOW'){
+      if(staleAction){existing.operating_bucket='REVALIDATE';existing.next_action=next;}
+      else if(fresh&&next&&existing.operating_bucket!=='REVALIDATE')existing.next_action=next;
+    }
     continue;
   }
   const mapped={
@@ -498,14 +522,14 @@ function liveProspectRows(){
     city:signal.city,
     district:signal.city,
     department:signal.region,
-    operating_bucket:signal.actionable?'ACTION_NOW':['CRITICAL','HIGH'].includes(signal.classification)?'RESEARCH_FIRST':'MONITOR',
-    operating_recommendation:signal.next_action||signal.signal_summary||'Revisar evidencia Radar.',
-    next_action:signal.next_action,
+    operating_bucket:actionable?'ACTION_NOW':staleAction?'REVALIDATE':['CRITICAL','HIGH'].includes(signal.classification)?'RESEARCH_FIRST':'MONITOR',
+    operating_recommendation:next||signal.signal_summary||'Revisar evidencia Radar.',
+    next_action:next,
     source_kind:'RADAR_LIVE',
     radar_signal_id:signal.id,
     radar_score:Number(signal.weighted_score)||0,
-    radar_verified_at:signal.last_verified_at||signal.updated_at||signal.created_at||null,
-    radar_actionable:!!signal.actionable,
+    radar_verified_at:signal.last_verified_at||null,
+    radar_actionable:actionable,
     radar_evidence_score:signal.evidence_score,
     radar_fit_score:signal.fit_score,
     radar_budget_score:signal.budget_score,
